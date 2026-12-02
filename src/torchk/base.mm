@@ -10,7 +10,15 @@ void init(const char* path) {
   g.dev = MTLCreateSystemDefaultDevice();
   g.queue = [g.dev newCommandQueue];
   if (path) {
-    NSData* d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path]];
+    // torch embeds two builds of its kernels: lib_01 (Metal 4, macOS 26) and lib_00 (older Metal, what torch itself
+    // loads before macOS 26). Before macOS 26, load lib_00 in place of lib_01.
+    std::string p = path;
+    if (![[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){26, 0, 0}]) {
+      const std::string from = "lib_01.metallib";
+      if (p.size() >= from.size() && p.compare(p.size() - from.size(), from.size(), from) == 0)
+        p.replace(p.size() - from.size(), from.size(), "lib_00.metallib");
+    }
+    NSData* d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:p.c_str()]];
     if (!d) { fprintf(stderr, "tk: cannot read %s\n", path); exit(1); }
     dispatch_data_t dd = dispatch_data_create(d.bytes, d.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     NSError* err = nil;

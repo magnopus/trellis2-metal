@@ -95,7 +95,8 @@ inline bool appleFamilyOrNewer(int family) { return [ctx().dev supportsFamily:(M
 // at::mps::has_mpp() (mps/MPSDevice.mm:151): macOS >= 26.2, Metal 4.0 kernels, Apple7+. The metallib this
 // runtime loads IS torch's metal_40 section, so the default is true; override for other setups.
 inline bool& hasMpp() {
-  static bool v = true;
+  // Before macOS 26.2 torch loads lib_00 (no MPP kernels) and takes the non-MPP paths, and so does this runtime.
+  static bool v = [[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){26, 2, 0}];
   return v;
 }
 
@@ -612,11 +613,33 @@ inline std::string conv3d_mpp_name(const Conv3dShape& s, DT dt, const Conv3dMppT
 inline void conv3d(Buf x, Buf W, const Buf* bias, Buf out, Buf tmpAct, Buf tmpW, DT dt, const Conv3dShape& s) {
   if ((bias != nullptr) != s.hasBias) heavyFail("conv3d: bias/hasBias mismatch");
   if (conv3d_route(s, dt) != Conv3dRoute::Metal) heavyFail("conv3d: pointwise/im2col matmul route not mirrored");
-  if (!hasMpp()) heavyFail("conv3d: non-MPP (conv3d_simd) path not mirrored");
   const int64_t cinpg = s.Cin / s.groups;
   conv3d_to_ndhwc(x, tmpAct, dt, s.N, s.Cin, s.D * s.H * s.W);
   conv3d_weights_to_dhwio(W, tmpW, dt, s.Cout, cinpg, s.k[0], s.k[1], s.k[2]);
   const Conv3DParams params = conv3d_params(s);
+  if (!hasMpp()) {
+    // Before macOS 26.2: conv3d_simd (Convolution.mm:398-409, select_conv3d_simd_tile in ConvolutionHeuristics.cpp:69),
+    // same arguments as conv3d_mpp. The long-index variant is not mirrored (planes past int32 do not occur here).
+    const auto& c = params.conv2d;
+    const bool small = (int64_t)c.outH * c.outW < 48;
+    const int br = small ? 32 : 64, bc = 64, sr = small ? 1 : 2, sc = 2;
+    const char* d = dt == F32 ? "float" : dt == F16 ? "half" : dt == BF16 ? "bfloat" : nullptr;
+    if (!d) heavyFail("conv3d: unsupported dtype");
+    char name[96];
+    snprintf(name, sizeof name, "conv3d_simd_%s_%d_%d_%d_%d", d, br, bc, sr, sc);
+    auto e = enc();
+    [e setComputePipelineState:pso(name)];
+    setBuf(e, tmpAct, 0);
+    setBuf(e, tmpW, 1);
+    setBuf(e, out, 2);
+    setVal(e, params, 3);
+    setBuf(e, bias ? *bias : tmpAct, 4);
+    const int64_t ocTiles = ceilDiv(c.C_out_per_group, bc), posTiles = ceilDiv((int64_t)c.outH * c.outW, br);
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(ocTiles * s.groups), (NSUInteger)posTiles, (NSUInteger)c.N * params.outD)
+        threadsPerThreadgroup:MTLSizeMake((NSUInteger)sr * sc * 32, 1, 1)];
+    ctx().ndispatch++;
+    return;
+  }
   const Conv3dMppTile tile = select_conv3d_mpp_tile(params, s.groups);
   const std::string name = conv3d_mpp_name(s, dt, tile);
   if (name.empty()) heavyFail("conv3d: no conv3d_mpp kernel for this configuration (torch falls back to conv3d_simd)");

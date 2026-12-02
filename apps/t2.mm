@@ -5,6 +5,9 @@
 // --glb runs o_voxel.postprocess.to_glb (src/glb) on the generated mesh and writes a textured GLB. With several
 // images --out / --glb name a directory. Extra timings: to_glb (remesh + simplify + uv_unwrap + bake + textures),
 // export, and total_glb = image -> GLB file.
+//   build/t2 --serve [--type 512] [--mode fast] [--warmup-image x.png]  keeps the models loaded and runs one job per stdin
+// line, "<image>\t<out.glb>\t<seed>\t<faces>\t<texture size>", answering each with one stdout line: "ready" once
+// loaded, then "ok key=value ..." (the timings, as in the summary line) or "error <message>". stderr carries the logs.
 #include "../src/pipeline.h"
 #include "../src/glb/to_glb.h"
 struct GlbArgs { std::string path; glb::GlbOpts o; };
@@ -67,11 +70,43 @@ static int runAll(const PipeOpts& o, const std::vector<std::string>& images, con
   return ok ? 0 : 1;
 }
 
+// --serve: one process, models loaded once, one job per stdin line (see the header).
+template <class I>
+static int serve(const PipeOpts& o, const std::string& warmImage, const GlbArgs& ga0) {
+  Pipeline<I> p(o);
+  if (!warmImage.empty()) @autoreleasepool { PipeOut r = p.run(load_image(warmImage)); runGlb(r, "", ga0.o);
+    fprintf(stderr, "warmup total %.2fs (+load %.2fs)\n", r.t["total"], r.t["load"]); }
+  printf("ready\n"); fflush(stdout);
+  char line[8192];
+  while (fgets(line, sizeof line, stdin)) @autoreleasepool {
+    std::vector<std::string> f; std::string cur;
+    for (char* c = line; *c && *c != '\n' && *c != '\r'; c++) { if (*c == '\t') { f.push_back(cur); cur.clear(); } else cur += *c; }
+    f.push_back(cur);
+    if (f.size() < 2 || f[0].empty()) { if (f.size() == 1 && f[0].empty()) continue; printf("error expected <image>\\t<out.glb>[\\t<seed>\\t<faces>\\t<texture size>]\n"); fflush(stdout); continue; }
+    GlbArgs ga = ga0;
+    p.o.seed = f.size() > 2 && !f[2].empty() ? strtoull(f[2].c_str(), 0, 10) : o.seed;
+    if (f.size() > 3 && !f[3].empty()) ga.o.faces = atoll(f[3].c_str());
+    if (f.size() > 4 && !f[4].empty()) ga.o.texture_size = atoi(f[4].c_str());
+    FILE* probe = fopen(f[0].c_str(), "rb");
+    if (!probe) { printf("error cannot read %s\n", f[0].c_str()); fflush(stdout); continue; }
+    fclose(probe);
+    PipeOut r = p.run(load_image(f[0]));
+    runGlb(r, f[1], ga.o);
+    double fpCur, fpPeak; footprint(fpCur, fpPeak);
+    printf("ok");
+    for (auto& kv : r.t) printf(" %s=%.2f", kv.first.c_str(), kv.second);
+    printf(" glb_faces=%lld glb_verts=%lld glb_bytes=%lld tokens=%lld voxels=%lld seed=%llu footprint_peak_gb=%.2f\n", (long long)r.glb_faces,
+           (long long)r.glb_verts, (long long)r.glb_bytes, (long long)r.tokens, (long long)r.mesh.coords.shape[0], (unsigned long long)p.o.seed, fpPeak);
+    fflush(stdout);
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
   @autoreleasepool {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     PipeOpts o; std::vector<std::string> images; std::string out, bench, mode = "parity", refp;
-    int runs = 1, warmup = 0; double poolGb = -1; GlbArgs ga;
+    int runs = 1, warmup = 0; double poolGb = -1; GlbArgs ga; bool serving = false; std::string warmImage;
     for (int i = 1; i < argc; i++) {
       std::string a = argv[i];
       auto nx = [&]() { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(2); } return std::string(argv[++i]); };
@@ -83,16 +118,19 @@ int main(int argc, char** argv) {
       else if (a == "--max-tokens") o.max_num_tokens = atoll(nx().c_str()); else if (a == "--quiet") o.verbose = false;
       else if (a == "--glb") ga.path = nx(); else if (a == "--faces") ga.o.faces = atoll(nx().c_str()); else if (a == "--texture-size") ga.o.texture_size = atoi(nx().c_str());
       else if (a == "--texture-format") ga.o.tex.png = nx() == "png"; else if (a == "--glb-verbose") ga.o.verbose = true;
+      else if (a == "--serve") serving = true; else if (a == "--warmup-image") warmImage = nx();
       else if (a == "--webp-alpha-quality") ga.o.tex.alpha_quality = atoi(nx().c_str());
       else if (a[0] != '-') images.push_back(a);
       else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     if (poolGb >= 0) pool().cap = (size_t)(poolGb * (1 << 30)); else if (!o.keep_models) pool().cap = (size_t)1 << 30;  // low-memory mode: keep few freed buffers
-    if (images.empty()) { fprintf(stderr, "usage: t2 --image <file> [--type 512|1024|1024_cascade] [--mode parity] [--out x.safetensors] [--glb x.glb]\n"); return 2; }
+    if (images.empty() && !serving) { fprintf(stderr, "usage: t2 --image <file> [--type 512|1024|1024_cascade] [--mode parity] [--out x.safetensors] [--glb x.glb]\n"); return 2; }
     fk::registerKernels();
     tk::init((o.root + "/build/torchlibs/lib_01.metallib").c_str());
     initOps();
     std::unique_ptr<STFile> ref; if (!refp.empty()) { ref.reset(new STFile(refp)); o.ref = ref.get(); }
+    if (serving && mode == "fast") return serve<FastImpl>(o, warmImage, ga);
+    if (serving && mode == "parity") return serve<ParityImpl>(o, warmImage, ga);
     if (mode == "fast") return runAll<FastImpl>(o, images, out, bench, runs, warmup, ga);
     if (mode == "parity") return runAll<ParityImpl>(o, images, out, bench, runs, warmup, ga);
     fprintf(stderr, "unknown mode %s\n", mode.c_str()); return 2;

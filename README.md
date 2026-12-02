@@ -11,6 +11,23 @@ Apple-silicon GPUs with no Python at runtime. Two builds from one binary:
 - **fast** (`--mode fast`): tolerance-bounded; the flow transformers run on fused Metal kernels written for this port.
   See below.
 
+## This fork (magnopus): macOS 15 and a resident server
+
+Upstream needs macOS 26. This fork also builds and runs on macOS 15 (tested on 15.6.1 with Xcode 16.4, M4 Max 128 GB):
+
+- The Metal 4 GEMM (MetalPerformancePrimitives) is compiled only with the macOS 26 SDK; older SDKs build the
+  MPSNDArray matmul path, which the fast build already falls back to.
+- Before macOS 26 the runtime loads torch's pre-Metal 4 kernel library (`build/torchlibs/lib_00.metallib`, the one torch
+  itself loads there) in place of `lib_01`. Before macOS 26.2 it takes torch's non-MPP paths, as torch does: the plain
+  `prefill_attention_*` kernels and `conv3d_simd_*` for the sparse-structure decoder (newly mirrored here).
+- `build/t2 --serve` keeps the models loaded and runs one job per stdin line,
+  `<image>\t<out.glb>\t<seed>\t<faces>\t<texture size>`, answering `ready` once loaded and then one
+  `ok key=value ...` (the stage times) or `error <message>` line per job.
+
+Measured on the M4 Max (512, fast, 1024 textures, warm): 40-70 s image to GLB per object, of which about 22 s is the
+sparse-structure flow; the official PyTorch-MPS pipeline took 141 s on the same image. The M4 Max has no GPU neural
+accelerators, so it does not reach the M5 Pro numbers above. Parity against torch was not re-checked on macOS 15.
+
 ## Results (M5 Pro, 20-core GPU, 64 GB, 5 example images, warm process, 1 warmup, seconds)
 
 `512`:

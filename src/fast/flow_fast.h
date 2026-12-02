@@ -192,6 +192,7 @@ inline const MppGemm& mppGemm() {
   done = true;
   const char* ev = getenv("T2_GEMM");
   if (ev && !strcmp(ev, "mps")) return g;
+#if defined(__MAC_26_0)  // the Metal 4 GEMM needs the macOS 26 SDK; older SDKs build the MPSNDArray path only
   if (@available(macOS 26.0, *)) {
     NSError* err = nil; MTLCompileOptions* o = [MTLCompileOptions new]; o.mathMode = MTLMathModeSafe; o.languageVersion = MTLLanguageVersion4_0;
     id<MTLLibrary> L = [tk::ctx().dev newLibraryWithSource:[NSString stringWithUTF8String:mppSource()] options:o error:&err];
@@ -202,6 +203,7 @@ inline const MppGemm& mppGemm() {
     }
     if (!g.mm) fprintf(stderr, "fast: Metal 4 GEMM unavailable (%s), using MPSNDArray matmul\n", err ? err.localizedDescription.UTF8String : "?");
   }
+#endif
   return g;
 }
 // out = x W^T (bias-less bf16); with geluBias: out = gelu_tanh(bf16(x W^T) + bias)
